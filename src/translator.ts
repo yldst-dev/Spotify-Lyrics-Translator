@@ -21,6 +21,40 @@ const LANGUAGE_NAMES: Record<string, string> = {
 
 export const isSupportedLanguage = (lang: string) => Object.hasOwn(LANGUAGE_NAMES, lang);
 
+export type DisplayOptions = {
+  meaning: boolean;
+  pronunciationKo: boolean;
+  romanization: boolean;
+};
+
+export type LyricAnnotation = {
+  meaning: string | null;
+  pronunciationKo: string | null;
+  romanization: string | null;
+};
+
+export const DEFAULT_DISPLAY: DisplayOptions = {
+  meaning: true,
+  pronunciationKo: false,
+  romanization: false,
+};
+
+export const hasAnyDisplay = (display: DisplayOptions) => display.meaning || display.pronunciationKo || display.romanization;
+
+export const isMeaningOnly = (display?: DisplayOptions) =>
+  !display || (display.meaning && !display.pronunciationKo && !display.romanization);
+
+export function readDisplayOptions(env: Record<string, string | undefined>): DisplayOptions {
+  return {
+    meaning: env.SLT_SHOW_MEANING !== "0",
+    pronunciationKo: env.SLT_SHOW_PRONUNCIATION_KO === "1",
+    romanization: env.SLT_SHOW_ROMANIZATION === "1",
+  };
+}
+
+const displayTag = (display: DisplayOptions) =>
+  [display.meaning && "m", display.pronunciationKo && "pk", display.romanization && "rm"].filter(Boolean).join("+");
+
 const SYSTEM = `You translate song lyrics for display directly under each original line in a music player.
 Translate each line so it reads naturally as lyrics in the target language, keeping tone, imagery, and wordplay rather than translating word for word.
 Read the whole song first and keep repeated lines and recurring phrases consistent.
@@ -48,9 +82,86 @@ const SCHEMA = {
   additionalProperties: false,
 };
 
-type Item = { i: number; text: string };
-type TranslateOptions = { signal?: AbortSignal; focus?: number[] };
-export type Provider = { id: string; translate: (lang: string, items: Item[], options?: TranslateOptions) => Promise<Item[]> };
+function buildSystemPrompt(display?: DisplayOptions) {
+  if (isMeaningOnly(display)) return SYSTEM;
+  const parts = [
+    "You annotate song lyrics for display directly under each original line in a music player.",
+    "Read the whole song first and keep repeated lines and recurring phrases consistent.",
+  ];
+  if (display!.meaning) {
+    parts.push(
+      'For "meaning": translate each line naturally as lyrics in the target language, keeping tone, imagery, and wordplay. Translate every non-target-language part in mixed-language lines. Keep only proper nouns and pure vocalizations as they are. Return "" for "meaning" when the entire line is already in the target language, or is only a vocalization or a symbol.',
+    );
+  }
+  if (display!.pronunciationKo) {
+    parts.push(
+      'For "pronunciation_ko": write how the original line is sung in natural Korean Hangul pronunciation (e.g., Japanese kanji/kana, Chinese, English, or other foreign words written phonetically in Hangul). For mixed lines with Korean and foreign words, return the entire line in Hangul pronunciation. Return "" when the entire line is already written only in Korean Hangul or has no speakable letters.',
+    );
+  }
+  if (display!.romanization) {
+    parts.push(
+      'For "romanization": write how the original line is sung in clean Latin-alphabet romanization (e.g., Hepburn romaji for Japanese, Revised Romanization for Korean, tone-free pinyin for Chinese). For mixed lines with non-Latin and Latin words, return the entire line in Latin letters. Return "" when the entire line is already written only in Latin letters or has no speakable letters.',
+    );
+  }
+  parts.push(
+    'Return exactly one entry for every input index. If the request has a "retranslate" list, fill or fix the requested fields for those indexes using the other lines as context, and return entries for those indexes only.',
+  );
+  return parts.join("\n");
+}
+
+function buildSchema(display?: DisplayOptions) {
+  if (isMeaningOnly(display)) return SCHEMA;
+  const properties: Record<string, { type: string }> = { i: { type: "integer" } };
+  const required = ["i"];
+  if (display!.meaning) {
+    properties.meaning = { type: "string" };
+    required.push("meaning");
+  }
+  if (display!.pronunciationKo) {
+    properties.pronunciation_ko = { type: "string" };
+    required.push("pronunciation_ko");
+  }
+  if (display!.romanization) {
+    properties.romanization = { type: "string" };
+    required.push("romanization");
+  }
+  return {
+    type: "object",
+    properties: {
+      lines: {
+        type: "array",
+        items: {
+          type: "object",
+          properties,
+          required,
+          additionalProperties: false,
+        },
+      },
+    },
+    required: ["lines"],
+    additionalProperties: false,
+  };
+}
+
+function buildJsonRule(display?: DisplayOptions) {
+  if (isMeaningOnly(display)) return JSON_RULE;
+  const sample: Record<string, unknown> = { i: 0 };
+  if (display!.meaning) sample.meaning = "...";
+  if (display!.pronunciationKo) sample.pronunciation_ko = "...";
+  if (display!.romanization) sample.romanization = "...";
+  return `Respond with only a JSON object of the form ${JSON.stringify({ lines: [sample] })}, with no Markdown fences and no other text.`;
+}
+
+type InputItem = { i: number; text: string };
+type Item = {
+  i: number;
+  text?: string;
+  meaning?: string;
+  pronunciation_ko?: string;
+  romanization?: string;
+};
+type TranslateOptions = { signal?: AbortSignal; focus?: number[]; display?: DisplayOptions };
+export type Provider = { id: string; translate: (lang: string, items: InputItem[], options?: TranslateOptions) => Promise<Item[]> };
 type SseEvent = { type?: string; [key: string]: unknown };
 
 class RetryableError extends Error {}
@@ -84,12 +195,22 @@ const raceAbort = <T>(promise: Promise<T>, signal: AbortSignal) =>
     promise.then(resolve, reject).finally(() => signal.removeEventListener("abort", onAbort));
   });
 
-const userContent = (lang: string, items: Item[], focus?: number[]) =>
-  JSON.stringify({ target_language: LANGUAGE_NAMES[lang], lines: items, ...(focus?.length ? { retranslate: focus } : {}) });
+const userContent = (lang: string, items: InputItem[], focus?: number[], display?: DisplayOptions) => {
+  const fields = isMeaningOnly(display)
+    ? undefined
+    : [display!.meaning && "meaning", display!.pronunciationKo && "pronunciation_ko", display!.romanization && "romanization"].filter(Boolean);
+  return JSON.stringify({
+    target_language: LANGUAGE_NAMES[lang],
+    ...(fields ? { fields } : {}),
+    lines: items,
+    ...(focus?.length ? { retranslate: focus } : {}),
+  });
+};
 
 const HANGUL = /\p{Script=Hangul}/u;
 const KANA = /[\p{Script=Hiragana}\p{Script=Katakana}]/u;
 const HAN = /\p{Script=Han}/u;
+const LATIN = /\p{Script=Latin}/u;
 const VOCALIZATION = /^(?:o+h+|a+h+|la|na|ye+a+h?|hey|wo+|whoa|uh|m|hmm|ha|da|doo|ya|yo)+$/;
 
 const lettersOf = (text: string): string[] => text.match(/\p{L}/gu) ?? [];
@@ -116,10 +237,31 @@ export function isTranslatable(text: string, lang: string) {
   return foreignLetterCount(text, lang) > 0;
 }
 
+export const needsKoreanPronunciation = (text: string) => lettersOf(text).some((char) => !HANGUL.test(char));
+
+export const needsRomanization = (text: string) => lettersOf(text).some((char) => !LATIN.test(char));
+
+export function lineNeedsDisplay(text: string, lang: string, display: DisplayOptions) {
+  if (!lettersOf(text).length) return false;
+  return (
+    (display.meaning && isTranslatable(text, lang)) ||
+    (display.pronunciationKo && needsKoreanPronunciation(text)) ||
+    (display.romanization && needsRomanization(text))
+  );
+}
+
 export function needsRetranslation(source: string, translation: string | undefined, lang: string) {
   if (isTargetScript("a", lang) === null || isVocalization(source) || foreignLetterCount(source, lang) < 3) return false;
   if (!translation || normalize(translation) === normalize(source)) return true;
   return !lettersOf(translation).some((char) => isTargetScript(char, lang));
+}
+
+function needsPronunciationRetry(source: string, value: string | undefined, target: RegExp) {
+  if (isVocalization(source)) return false;
+  const nonTarget = lettersOf(source).filter((char) => !target.test(char)).length;
+  if (nonTarget < 3) return false;
+  if (!value || normalize(value) === normalize(source)) return true;
+  return !lettersOf(value).some((char) => target.test(char));
 }
 
 export function parseLines(text: string): Item[] {
@@ -133,7 +275,16 @@ export function parseLines(text: string): Item[] {
     throw new RetryableError("response JSON is invalid");
   }
   if (!Array.isArray(lines)) throw new RetryableError("response JSON has no lines array");
-  return lines.filter((line): line is Item => Number.isInteger(line?.i) && typeof line?.text === "string");
+  return lines.filter(
+    (line): line is Item =>
+      typeof line === "object" &&
+      line !== null &&
+      Number.isInteger((line as Item).i) &&
+      (typeof (line as Item).text === "string" ||
+        typeof (line as Item).meaning === "string" ||
+        typeof (line as Item).pronunciation_ko === "string" ||
+        typeof (line as Item).romanization === "string"),
+  );
 }
 
 const parseSseBlock = (block: string): SseEvent | null => {
@@ -199,12 +350,12 @@ function createResponsesProvider(
   name: string,
   label: string,
   { baseUrl, apiKey, model, effort, retryDelayMs = 2000 }: ConnectionOptions,
-  body: Record<string, unknown>,
+  extraBody: (display?: DisplayOptions) => Record<string, unknown>,
   isRetryableStatus: (status: number) => boolean,
 ): Provider {
   const { urlVar, keyVar } = CONNECTIONS[name];
 
-  async function once(lang: string, items: Item[], { signal, focus }: TranslateOptions) {
+  async function once(lang: string, items: InputItem[], { signal, focus, display }: TranslateOptions) {
     if (!baseUrl) throw new Error(`${urlVar} is not set`);
     if (!apiKey) throw new Error(`${keyVar} is not set`);
     let res: Response;
@@ -214,12 +365,12 @@ function createResponsesProvider(
         headers: { authorization: `Bearer ${apiKey}`, "content-type": "application/json" },
         body: JSON.stringify({
           model,
-          instructions: `${SYSTEM}\n${JSON_RULE}`,
-          input: [{ role: "user", content: userContent(lang, items, focus) }],
+          instructions: `${buildSystemPrompt(display)}\n${buildJsonRule(display)}`,
+          input: [{ role: "user", content: userContent(lang, items, focus, display) }],
           store: false,
           stream: true,
           reasoning: { effort },
-          ...body,
+          ...extraBody(display),
         }),
         signal: requestSignal(signal),
       });
@@ -258,18 +409,29 @@ function createResponsesProvider(
 
 export function createCodexProvider({ serviceTier = "priority", ...options }: ConnectionOptions & { serviceTier?: CodexServiceTier }) {
   const tier = serviceTier === "priority" ? { service_tier: "priority" } : {};
-  return createResponsesProvider("codex", "codex gateway", options, tier, (status) => status === 429 || status === 500 || status === 502 || status === 504);
+  return createResponsesProvider(
+    "codex",
+    "codex gateway",
+    options,
+    () => tier,
+    (status) => status === 429 || status === 500 || status === 502 || status === 504,
+  );
 }
 
 export function createOpenAIProvider(options: ConnectionOptions) {
-  const format = { type: "json_schema", name: "lyrics_translation", strict: true, schema: SCHEMA };
-  return createResponsesProvider("openai", "openai", options, { text: { format } }, (status) => status === 429 || status >= 500);
+  return createResponsesProvider(
+    "openai",
+    "openai",
+    options,
+    (display) => ({ text: { format: { type: "json_schema", name: "lyrics_translation", strict: true, schema: buildSchema(display) } } }),
+    (status) => status === 429 || status >= 500,
+  );
 }
 
 export function createOpenRouterProvider(options: ConnectionOptions): Provider {
   const { baseUrl, apiKey, model, effort, retryDelayMs = 2000 } = options;
 
-  async function once(lang: string, items: Item[], { signal, focus }: TranslateOptions) {
+  async function once(lang: string, items: InputItem[], { signal, focus, display }: TranslateOptions) {
     if (!apiKey) throw new Error("OPENROUTER_API_KEY is not set");
     let res: Response;
     try {
@@ -283,10 +445,10 @@ export function createOpenRouterProvider(options: ConnectionOptions): Provider {
         body: JSON.stringify({
           model,
           messages: [
-            { role: "system", content: SYSTEM },
-            { role: "user", content: userContent(lang, items, focus) },
+            { role: "system", content: buildSystemPrompt(display) },
+            { role: "user", content: userContent(lang, items, focus, display) },
           ],
-          response_format: { type: "json_schema", json_schema: { name: "lyrics_translation", strict: true, schema: SCHEMA } },
+          response_format: { type: "json_schema", json_schema: { name: "lyrics_translation", strict: true, schema: buildSchema(display) } },
           provider: { require_parameters: true },
           reasoning: { effort, exclude: true },
         }),
@@ -325,7 +487,7 @@ export function createOpenRouterProvider(options: ConnectionOptions): Provider {
 export function createClaudeProvider(options: ConnectionOptions): Provider {
   const { baseUrl, apiKey, model, effort, retryDelayMs = 2000 } = options;
 
-  async function once(lang: string, items: Item[], { signal, focus }: TranslateOptions) {
+  async function once(lang: string, items: InputItem[], { signal, focus, display }: TranslateOptions) {
     if (!apiKey) throw new Error("ANTHROPIC_API_KEY is not set");
     let res: Response;
     try {
@@ -341,9 +503,9 @@ export function createClaudeProvider(options: ConnectionOptions): Provider {
           model,
           max_tokens: 16000,
           fallbacks: "default",
-          output_config: { effort, format: { type: "json_schema", schema: SCHEMA } },
-          system: SYSTEM,
-          messages: [{ role: "user", content: userContent(lang, items, focus) }],
+          output_config: { effort, format: { type: "json_schema", schema: buildSchema(display) } },
+          system: buildSystemPrompt(display),
+          messages: [{ role: "user", content: userContent(lang, items, focus, display) }],
         }),
         signal: requestSignal(signal),
       });
@@ -368,8 +530,19 @@ export function createClaudeProvider(options: ConnectionOptions): Provider {
 
 const mockProvider: Provider = {
   id: "mock",
-  translate: async (_lang, items, { focus } = {}) =>
-    items.filter(({ i }) => !focus || focus.includes(i)).map(({ i }) => ({ i, text: `〔${i + 1}〕` })),
+  translate: async (_lang, items, { focus, display } = {}) =>
+    items
+      .filter(({ i }) => !focus || focus.includes(i))
+      .map(({ i }) =>
+        isMeaningOnly(display)
+          ? { i, text: `〔${i + 1}〕` }
+          : {
+              i,
+              ...(display!.meaning ? { meaning: `〔${i + 1}〕` } : {}),
+              ...(display!.pronunciationKo ? { pronunciation_ko: `발음 ${i + 1}` } : {}),
+              ...(display!.romanization ? { romanization: `romaji ${i + 1}` } : {}),
+            },
+      ),
 };
 
 export function providerFromEnv(env: Env = process.env): Provider {
@@ -417,38 +590,90 @@ function openCache(path: string) {
   return db;
 }
 
-export function createTranslator(provider: Provider = providerFromEnv(), dbPath = join(DATA_DIR, "cache.sqlite")) {
+const cleanField = (value: string | undefined, source: string) => {
+  const trimmed = value?.trim();
+  return trimmed && normalize(trimmed) !== source ? trimmed : null;
+};
+
+export type TranslatorFn = {
+  (trackId: string, lang: string, lines: string[], signal?: AbortSignal): Promise<(string | null)[]>;
+  annotate: (
+    trackId: string,
+    lang: string,
+    lines: string[],
+    display?: DisplayOptions,
+    signal?: AbortSignal,
+  ) => Promise<(LyricAnnotation | null)[]>;
+};
+
+export function createTranslator(provider: Provider = providerFromEnv(), dbPath = join(DATA_DIR, "cache.sqlite")): TranslatorFn {
   const db = openCache(dbPath);
   const read = db.query<{ lines: string }, [string]>("SELECT lines FROM translations WHERE key = ?");
   const write = db.query("INSERT OR REPLACE INTO translations (key, lines, created) VALUES (?, ?, ?)");
-  const jobs = new Map<string, { promise: Promise<(string | null)[]>; controller: AbortController; waiters: number }>();
+  const jobs = new Map<string, { promise: Promise<(LyricAnnotation | null)[]>; controller: AbortController; waiters: number }>();
 
-  const keyOf = (trackId: string, lang: string, lines: string[]) =>
-    [PROMPT_VERSION, provider.id, lang, trackId, Bun.hash(lines.join("\n")).toString(16)].join(":");
+  const keyOf = (trackId: string, lang: string, lines: string[], display: DisplayOptions) => {
+    const hash = Bun.hash(lines.join("\n")).toString(16);
+    if (isMeaningOnly(display)) return [PROMPT_VERSION, provider.id, lang, trackId, hash].join(":");
+    return [PROMPT_VERSION, provider.id, lang, displayTag(display), trackId, hash].join(":");
+  };
 
-  async function run(key: string, lang: string, lines: string[], signal: AbortSignal) {
-    const items = lines.map((text, i) => ({ i, text: normalize(text) })).filter(({ text }) => isTranslatable(text, lang));
+  async function run(key: string, lang: string, lines: string[], display: DisplayOptions, signal: AbortSignal) {
+    if (!hasAnyDisplay(display)) return lines.map(() => null);
+    const meaningOnly = isMeaningOnly(display);
+    const items = lines
+      .map((text, i) => ({ i, text: normalize(text) }))
+      .filter(({ text }) => lineNeedsDisplay(text, lang, display));
     const sources = new Map(items.map(({ i, text }) => [i, text]));
-    const byIndex = new Map<number, string>();
+    const byIndex = new Map<number, { meaning?: string; pronunciationKo?: string; romanization?: string }>();
     const answered = new Set<number>();
+
     const accept = (entries: Item[], focus?: Set<number>) => {
-      for (const { i, text } of entries) {
-        const source = sources.get(i);
-        if (source === undefined || (focus && !focus.has(i))) continue;
-        answered.add(i);
-        if (!text.trim()) continue;
-        if (focus && needsRetranslation(source, text, lang) && byIndex.has(i)) continue;
-        byIndex.set(i, text.trim());
+      for (const entry of entries) {
+        const source = sources.get(entry.i);
+        if (source === undefined || (focus && !focus.has(entry.i))) continue;
+        answered.add(entry.i);
+        const current = byIndex.get(entry.i) ?? {};
+        if (display.meaning) {
+          const rawMeaning = (meaningOnly ? entry.text : (entry.meaning ?? entry.text))?.trim();
+          if (rawMeaning && (!focus || !needsRetranslation(source, rawMeaning, lang) || !current.meaning)) {
+            current.meaning = rawMeaning;
+          }
+        }
+        if (display.pronunciationKo) {
+          const rawPk = entry.pronunciation_ko?.trim();
+          if (rawPk && (!focus || !needsPronunciationRetry(source, rawPk, HANGUL) || !current.pronunciationKo)) {
+            current.pronunciationKo = rawPk;
+          }
+        }
+        if (display.romanization) {
+          const rawRm = entry.romanization?.trim();
+          if (rawRm && (!focus || !needsPronunciationRetry(source, rawRm, LATIN) || !current.romanization)) {
+            current.romanization = rawRm;
+          }
+        }
+        byIndex.set(entry.i, current);
       }
+    };
+
+    const needsSecondPass = ({ i, text }: InputItem) => {
+      if (!answered.has(i)) return true;
+      const current = byIndex.get(i);
+      if (display.meaning && isTranslatable(text, lang) && needsRetranslation(text, current?.meaning, lang)) return true;
+      if (display.pronunciationKo && needsKoreanPronunciation(text) && needsPronunciationRetry(text, current?.pronunciationKo, HANGUL))
+        return true;
+      if (display.romanization && needsRomanization(text) && needsPronunciationRetry(text, current?.romanization, LATIN)) return true;
+      return false;
     };
 
     let complete = true;
     if (items.length) {
-      accept(await provider.translate(lang, items, { signal }));
-      const focus = items.filter(({ i, text }) => !answered.has(i) || needsRetranslation(text, byIndex.get(i), lang)).map(({ i }) => i);
+      const options: TranslateOptions = meaningOnly ? { signal } : { signal, display };
+      accept(await provider.translate(lang, items, options));
+      const focus = items.filter(needsSecondPass).map(({ i }) => i);
       if (focus.length) {
         try {
-          accept(await provider.translate(lang, items, { signal, focus }), new Set(focus));
+          accept(await provider.translate(lang, items, { ...options, focus }), new Set(focus));
         } catch (error) {
           if (signal.aborted) throw error;
           complete = false;
@@ -456,23 +681,48 @@ export function createTranslator(provider: Provider = providerFromEnv(), dbPath 
       }
       if (!answered.size) throw new RetryableError("provider returned no lines");
     }
-    const result = lines.map((_, i) => {
-      const translation = byIndex.get(i);
-      return translation && translation !== sources.get(i) ? translation : null;
+
+    const result: (LyricAnnotation | null)[] = lines.map((_, i) => {
+      const source = sources.get(i);
+      const entry = byIndex.get(i);
+      if (!source || !entry) return null;
+      const meaning = display.meaning && isTranslatable(source, lang) ? cleanField(entry.meaning, source) : null;
+      const pronunciationKo = display.pronunciationKo && needsKoreanPronunciation(source) ? cleanField(entry.pronunciationKo, source) : null;
+      const romanization = display.romanization && needsRomanization(source) ? cleanField(entry.romanization, source) : null;
+      if (!meaning && !pronunciationKo && !romanization) return null;
+      return { meaning, pronunciationKo, romanization };
     });
-    if (complete) write.run(key, JSON.stringify(result), Date.now());
+
+    if (complete) {
+      const stored = meaningOnly ? result.map((entry) => entry?.meaning ?? null) : result;
+      write.run(key, JSON.stringify(stored), Date.now());
+    }
     return result;
   }
 
-  return async function translate(trackId: string, lang: string, lines: string[], signal?: AbortSignal) {
-    const key = keyOf(trackId, lang, lines);
+  async function annotate(
+    trackId: string,
+    lang: string,
+    lines: string[],
+    display: DisplayOptions = DEFAULT_DISPLAY,
+    signal?: AbortSignal,
+  ): Promise<(LyricAnnotation | null)[]> {
+    const key = keyOf(trackId, lang, lines, display);
     const cached = read.get(key);
-    if (cached) return JSON.parse(cached.lines) as (string | null)[];
+    if (cached) {
+      const parsed = JSON.parse(cached.lines) as unknown[];
+      if (isMeaningOnly(display)) {
+        return (parsed as (string | null)[]).map((meaning) =>
+          meaning ? { meaning, pronunciationKo: null, romanization: null } : null,
+        );
+      }
+      return parsed as (LyricAnnotation | null)[];
+    }
 
     let job = jobs.get(key);
     if (!job) {
       const controller = new AbortController();
-      const promise = run(key, lang, lines, controller.signal).finally(() => {
+      const promise = run(key, lang, lines, display, controller.signal).finally(() => {
         if (jobs.get(key)?.controller === controller) jobs.delete(key);
       });
       promise.catch(() => {});
@@ -491,5 +741,10 @@ export function createTranslator(provider: Provider = providerFromEnv(), dbPath 
         if (jobs.get(key) === current) jobs.delete(key);
       }
     }
-  };
+  }
+
+  const translate = (async (trackId: string, lang: string, lines: string[], signal?: AbortSignal) =>
+    (await annotate(trackId, lang, lines, DEFAULT_DISPLAY, signal)).map((entry) => entry?.meaning ?? null)) as TranslatorFn;
+  translate.annotate = annotate;
+  return translate;
 }

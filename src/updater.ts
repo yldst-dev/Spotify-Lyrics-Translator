@@ -9,6 +9,20 @@ const UPDATE_REPO = process.env.SLT_UPDATE_REPO || "yldst-dev/Spotify-Lyrics-Tra
 const VERSION_TAG = /^v(\d+)\.(\d+)\.(\d+)$/;
 const SIGNERS_FILE = "release-signers";
 const BOOT_TIMEOUT_MS = 15_000;
+const BASE_ENV_KEYS = [
+  "PATH",
+  "HOME",
+  "USERPROFILE",
+  "APPDATA",
+  "LOCALAPPDATA",
+  "SystemRoot",
+  "WINDIR",
+  "TEMP",
+  "TMP",
+  "ComSpec",
+  "PATHEXT",
+  "XDG_DATA_HOME",
+];
 
 type UpdateResult = { status: "updated"; from: string; to: string } | { status: "skipped"; reason: string };
 
@@ -48,6 +62,15 @@ const freePort = () => {
   return port as number;
 };
 
+const safeBaseEnv = () => {
+  const env: Record<string, string> = {};
+  for (const key of BASE_ENV_KEYS) {
+    const value = process.env[key];
+    if (value !== undefined) env[key] = value;
+  }
+  return env;
+};
+
 export async function daemonBoots(root = ROOT, timeoutMs = BOOT_TIMEOUT_MS) {
   const dataDir = await mkdtemp(join(tmpdir(), "slt-boot-"));
   const port = freePort();
@@ -55,8 +78,7 @@ export async function daemonBoots(root = ROOT, timeoutMs = BOOT_TIMEOUT_MS) {
   const child = Bun.spawn([process.execPath, join(root, "src/daemon.ts")], {
     cwd: dataDir,
     env: {
-      PATH: process.env.PATH ?? "",
-      HOME: process.env.HOME ?? "",
+      ...safeBaseEnv(),
       SLT_DATA_DIR: dataDir,
       SLT_ENV_FILE: join(dataDir, ".env"),
       SLT_PORT: String(port),
@@ -66,6 +88,7 @@ export async function daemonBoots(root = ROOT, timeoutMs = BOOT_TIMEOUT_MS) {
     },
     stdout: "ignore",
     stderr: "ignore",
+    windowsHide: true,
   });
   try {
     const deadline = Date.now() + timeoutMs;
@@ -81,7 +104,8 @@ export async function daemonBoots(root = ROOT, timeoutMs = BOOT_TIMEOUT_MS) {
     }
     return false;
   } finally {
-    child.kill(9);
+    if (process.platform === "win32") child.kill();
+    else child.kill(9);
     await rm(dataDir, { recursive: true, force: true });
   }
 }
@@ -128,6 +152,16 @@ export async function applyUpdate(
   return { status: "updated", from: from.slice(0, 7), to: tag };
 }
 
-export async function isSpotifyRunning() {
-  return (await $`pgrep -x Spotify`.quiet().nothrow()).exitCode === 0;
+export async function isSpotifyRunning(platform: NodeJS.Platform = process.platform) {
+  if (platform === "win32") {
+    const child = Bun.spawn(["tasklist", "/FI", "IMAGENAME eq Spotify.exe", "/NH"], {
+      stdout: "pipe",
+      stderr: "ignore",
+      windowsHide: true,
+    });
+    const [out, code] = await Promise.all([new Response(child.stdout).text(), child.exited]);
+    return code === 0 && /spotify\.exe/i.test(out);
+  }
+  const name = platform === "darwin" ? "Spotify" : "spotify";
+  return (await $`pgrep -x ${name}`.quiet().nothrow()).exitCode === 0;
 }

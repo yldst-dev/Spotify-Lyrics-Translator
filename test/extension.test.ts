@@ -15,13 +15,22 @@ function boot(answer: (trackId: string) => Answer) {
   let lines: ReturnType<typeof line>[] = [];
 
   function line(text: string) {
-    let node: { className: string; textContent: string; remove: () => void } | null = null;
+    type NodeStub = {
+      className: string;
+      textContent: string;
+      children: NodeStub[];
+      append: (...kids: NodeStub[]) => void;
+      replaceChildren: (...kids: NodeStub[]) => void;
+      remove: () => void;
+    };
+    let node: NodeStub | null = null;
     return {
       text,
       translation: () => node?.textContent ?? null,
+      children: () => node?.children.map((child) => ({ className: child.className, text: child.textContent })) ?? [],
       firstElementChild: { textContent: text, classList: { contains: () => false } },
       querySelector: () => node,
-      append(child: typeof node) {
+      append(child: NodeStub) {
         node = child;
         if (node) node.remove = () => (node = null);
       },
@@ -40,11 +49,34 @@ function boot(answer: (trackId: string) => Answer) {
     return Response.json(body, { status });
   };
 
+  const makeEl = () => {
+    const el: {
+      className: string;
+      textContent: string;
+      children: unknown[];
+      append: (...kids: unknown[]) => void;
+      replaceChildren: (...kids: unknown[]) => void;
+      classList: { contains: () => boolean };
+    } = {
+      className: "",
+      textContent: "",
+      children: [],
+      append(...kids: unknown[]) {
+        this.children.push(...kids);
+      },
+      replaceChildren(...kids: unknown[]) {
+        this.children = [...kids];
+      },
+      classList: { contains: () => false },
+    };
+    return el;
+  };
+
   const sandbox: Record<string, unknown> = {
     window: { fetch: fakeFetch },
     document: {
       currentScript: { dataset: { sltToken: "the-token" } },
-      createElement: () => ({ append() {}, classList: { contains: () => false } }),
+      createElement: makeEl,
       head: { append() {} },
       documentElement: { setAttribute() {}, toggleAttribute() {} },
       body: {},
@@ -135,4 +167,24 @@ test("a transient failure backs off and then stops", async () => {
   }
   expect(delays).toEqual([10000, 30000, 120000]);
   expect(posts).toHaveLength(4);
+});
+
+test("renders stacked pronunciation, romanization, and meaning lines from annotations", async () => {
+  const { open } = boot(() => ({
+    status: 200,
+    body: {
+      translations: ["뜻 A", null],
+      annotations: [
+        { meaning: "뜻 A", pronunciationKo: "발음 A", romanization: "romaji A" },
+        { meaning: null, pronunciationKo: "발음 B", romanization: null },
+      ],
+    },
+  }));
+  const rendered = await open(TRACK_A);
+  expect(rendered[0].children()).toEqual([
+    { className: "slt-line slt-pronunciation", text: "발음 A" },
+    { className: "slt-line slt-romanization", text: "romaji A" },
+    { className: "slt-line slt-meaning", text: "뜻 A" },
+  ]);
+  expect(rendered[1].translation()).toBe("발음 B");
 });

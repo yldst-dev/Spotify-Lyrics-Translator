@@ -23,7 +23,17 @@ const gateway = Bun.serve({
     seen.push({ auth: req.headers.get("authorization"), host: new URL(req.url).host });
     if (gatewayStatus !== 200) return new Response("denied", { status: gatewayStatus });
     const { input } = (await req.json()) as { input: { content: string }[] };
-    const lines = (JSON.parse(input[0].content).lines as { i: number }[]).map(({ i }) => ({ i, text: "번역" }));
+    const payload = JSON.parse(input[0].content) as { fields?: string[]; lines: { i: number }[] };
+    const lines = payload.lines.map(({ i }) =>
+      payload.fields
+        ? {
+            i,
+            ...(payload.fields.includes("meaning") ? { meaning: "번역" } : {}),
+            ...(payload.fields.includes("pronunciation_ko") ? { pronunciation_ko: "발음" } : {}),
+            ...(payload.fields.includes("romanization") ? { romanization: "romaji" } : {}),
+          }
+        : { i, text: "번역" },
+    );
     return new Response(`data: ${JSON.stringify({ type: "response.output_text.done", text: JSON.stringify({ lines }) })}\n\n`);
   },
 });
@@ -214,4 +224,43 @@ test("a rejected key tells the extension not to retry", async () => {
   expect(res.status).toBe(502);
   expect(await res.json()).toEqual({ error: "translation failed", retry: false });
   expect(seen).toHaveLength(1);
+});
+
+test("the daemon records its live status and patch error to daemon-state.json", async () => {
+  const state = (await Bun.file(join(dir, "daemon-state.json")).json()) as {
+    pid: number;
+    root: string;
+    canWrite: boolean;
+    lastPatchError: string | null;
+  };
+  expect(state.pid).toBeGreaterThan(0);
+  expect(state.root).toBe(ROOT);
+  expect(state.canWrite).toBe(false);
+  expect(state.lastPatchError).toBeTruthy();
+});
+
+test("display checkboxes save to .env and return structured annotations immediately", async () => {
+  const rejected = await save({ apiUrl: gatewayUrl, display: { meaning: false, pronunciationKo: false, romanization: false } });
+  expect(rejected.status).toBe(400);
+  expect(await rejected.json()).toEqual({ error: "display_required" });
+
+  const savedRes = await save({ apiUrl: gatewayUrl, display: { meaning: true, pronunciationKo: true, romanization: true } });
+  expect(savedRes.status).toBe(200);
+  expect(((await savedRes.json()) as { display: unknown }).display).toEqual({
+    meaning: true,
+    pronunciationKo: true,
+    romanization: true,
+  });
+  const savedEnv = await envText();
+  expect(savedEnv).toContain("SLT_SHOW_MEANING=1\n");
+  expect(savedEnv).toContain("SLT_SHOW_PRONUNCIATION_KO=1\n");
+  expect(savedEnv).toContain("SLT_SHOW_ROMANIZATION=1\n");
+
+  const annotated = await translate("5".repeat(22), ["夜の駅で待ってる"]);
+  expect(await annotated.json()).toEqual({
+    translations: ["번역"],
+    annotations: [{ meaning: "번역", pronunciationKo: "발음", romanization: "romaji" }],
+  });
+
+  await save({ apiUrl: gatewayUrl, display: { meaning: true, pronunciationKo: false, romanization: false } });
 });

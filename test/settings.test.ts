@@ -108,3 +108,35 @@ test("updateEnvFile creates a missing file", async () => {
   await updateEnvFile(path, { A: "1" });
   expect((await Bun.file(path).text()).trim()).toBe("A=1");
 });
+
+test("display options are read, validated, and saved cleanly", () => {
+  expect(readSettings({}).display).toEqual({ meaning: true, pronunciationKo: false, romanization: false });
+  expect(readSettings({ SLT_SHOW_MEANING: "0", SLT_SHOW_PRONUNCIATION_KO: "1", SLT_SHOW_ROMANIZATION: "1" }).display).toEqual({
+    meaning: false,
+    pronunciationKo: true,
+    romanization: true,
+  });
+
+  const env = { OPENAI_API_KEY: "saved" };
+  expect(
+    resolveSettings(
+      { translator: "openai", apiUrl: "https://api.openai.com/v1", display: { meaning: false, pronunciationKo: false, romanization: false } },
+      env,
+    ),
+  ).toBe("display_required");
+  expect(
+    resolveSettings({ translator: "openai", apiUrl: "https://api.openai.com/v1", display: { meaning: "yes" } }, env),
+  ).toBe("invalid_display");
+  expect(
+    resolveSettings(
+      { translator: "openai", apiUrl: "https://api.openai.com/v1", display: { meaning: true, pronunciationKo: true, romanization: false } },
+      env,
+    ),
+  ).toEqual({
+    SLT_TRANSLATOR: "openai",
+    OPENAI_BASE_URL: "https://api.openai.com/v1",
+    SLT_SHOW_MEANING: "1",
+    SLT_SHOW_PRONUNCIATION_KO: "1",
+    SLT_SHOW_ROMANIZATION: "0",
+  });
+});

@@ -6,7 +6,18 @@ import { join } from "node:path";
 
 const dir = mkdtempSync(join(tmpdir(), "slt-tr-"));
 process.env.SLT_DATA_DIR = dir;
-const { classifyFailure, createTranslator, isSupportedLanguage, isTransient, isTranslatable, needsRetranslation, parseLines } = await import("../src/translator");
+const {
+  classifyFailure,
+  createTranslator,
+  isSupportedLanguage,
+  isTransient,
+  isTranslatable,
+  lineNeedsDisplay,
+  needsRetranslation,
+  parseLines,
+  providerFromEnv,
+  readDisplayOptions,
+} = await import("../src/translator");
 const PROMPT_PREFIX = (await Bun.file(new URL("../src/translator.ts", import.meta.url)).text()).match(/PROMPT_VERSION = (\d+)/)![1] + ":";
 const asProvider = (translate: (lang: string, items: { i: number; text: string }[]) => Promise<{ i: number; text: string }[]>) => ({ id: "test", translate });
 
@@ -278,4 +289,77 @@ test("only transient failures are marked for another try", () => {
   expect(isTransient(failure(() => parseLines("no json here")))).toBe(true);
   expect(isTransient(new DOMException("slow", "TimeoutError"))).toBe(true);
   expect(isTransient(new Error("codex gateway 401"))).toBe(false);
+});
+
+test("lineNeedsDisplay selects lines per meaning, Korean pronunciation, and romanization", () => {
+  expect(readDisplayOptions({})).toEqual({ meaning: true, pronunciationKo: false, romanization: false });
+  expect(readDisplayOptions({ SLT_SHOW_MEANING: "0", SLT_SHOW_PRONUNCIATION_KO: "1", SLT_SHOW_ROMANIZATION: "1" })).toEqual({
+    meaning: false,
+    pronunciationKo: true,
+    romanization: true,
+  });
+
+  const onlyMeaning = { meaning: true, pronunciationKo: false, romanization: false };
+  const onlyPk = { meaning: false, pronunciationKo: true, romanization: false };
+  const onlyRm = { meaning: false, pronunciationKo: false, romanization: true };
+
+  expect(lineNeedsDisplay("오늘도 걷는다", "ko", onlyMeaning)).toBe(false);
+  expect(lineNeedsDisplay("오늘도 걷는다", "ko", onlyPk)).toBe(false);
+  expect(lineNeedsDisplay("오늘도 걷는다", "ko", onlyRm)).toBe(true);
+
+  expect(lineNeedsDisplay("hello world", "ko", onlyPk)).toBe(true);
+  expect(lineNeedsDisplay("hello world", "ko", onlyRm)).toBe(false);
+
+  expect(lineNeedsDisplay("夜の駅で待ってる", "ko", onlyPk)).toBe(true);
+  expect(lineNeedsDisplay("夜の駅で待ってる", "ko", onlyRm)).toBe(true);
+  expect(lineNeedsDisplay("♪", "ko", { meaning: true, pronunciationKo: true, romanization: true })).toBe(false);
+});
+
+test("annotate supports meaning, Korean pronunciation, romanization, second-pass retry, and isolated cache", async () => {
+  const calls: { focus?: number[]; display?: unknown }[] = [];
+  const provider = {
+    id: "multi",
+    translate: async (
+      _lang: string,
+      items: { i: number; text: string }[],
+      options: { focus?: number[]; display?: { meaning: boolean; pronunciationKo: boolean; romanization: boolean } } = {},
+    ) => {
+      calls.push({ focus: options.focus, display: options.display });
+      if (!options.focus) {
+        return [
+          { i: 0, meaning: "밤의 역에서 기다려", pronunciation_ko: "夜の駅で待ってる", romanization: "yoru no eki de matteru" },
+          { i: 1, meaning: "안녕 세상", pronunciation_ko: "헬로 월드", romanization: "hello world" },
+          { i: 2, meaning: "", pronunciation_ko: "", romanization: "oneuldo geonneunda" },
+        ];
+      }
+      return items
+        .filter(({ i }) => options.focus?.includes(i))
+        .map(({ i }) => ({ i, meaning: "밤의 역에서 기다려", pronunciation_ko: "요루노 에키데 맛테루", romanization: "yoru no eki de matteru" }));
+    },
+  };
+
+  const translate = createTranslator(provider, join(dir, "multi.sqlite"));
+  const display = { meaning: true, pronunciationKo: true, romanization: true };
+  const lines = ["夜の駅で待ってる", "hello world", "오늘도 걷는다", "♪"];
+
+  const first = await translate.annotate(TRACK, "ko", lines, display);
+  expect(calls).toHaveLength(2);
+  expect(calls[1].focus).toEqual([0]);
+  expect(first).toEqual([
+    { meaning: "밤의 역에서 기다려", pronunciationKo: "요루노 에키데 맛테루", romanization: "yoru no eki de matteru" },
+    { meaning: "안녕 세상", pronunciationKo: "헬로 월드", romanization: null },
+    { meaning: null, pronunciationKo: null, romanization: "oneuldo geonneunda" },
+    null,
+  ]);
+
+  expect(await translate.annotate(TRACK, "ko", lines, display)).toEqual(first);
+  expect(calls).toHaveLength(2);
+
+  const mockAll = await createTranslator(providerFromEnv({ SLT_TRANSLATOR: "mock" }), join(dir, "mock-multi.sqlite")).annotate(
+    TRACK,
+    "ko",
+    ["夜の駅で待ってる"],
+    display,
+  );
+  expect(mockAll).toEqual([{ meaning: "〔1〕", pronunciationKo: "발음 1", romanization: "romaji 1" }]);
 });

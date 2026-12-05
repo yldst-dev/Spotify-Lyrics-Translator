@@ -1,10 +1,11 @@
 import { timingSafeEqual } from "node:crypto";
-import { chmod, stat } from "node:fs/promises";
-import { AUTO_UPDATE, DATA_DIR, DEV, DEV_LOADER, ENV_FILE, EXTENSION, LOG_FILE, PORT, SPOTIFY_ORIGIN } from "./config";
+import { appendFile, chmod, mkdir, rename, stat, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { AUTO_UPDATE, DATA_DIR, DEV, DEV_LOADER, ENV_FILE, EXTENSION, LOG_FILE, PORT, ROOT, SPOTIFY_ORIGIN, STATE_FILE } from "./config";
 import { rotateLog } from "./logs";
 import { hashFile, loadToken, spotify } from "./patcher";
 import { activeUsesPlainHttp, readSettings, resolveSettings, runConnectionTest, saveSettings } from "./settings";
-import { classifyFailure, createTranslator, isSupportedLanguage, isTransient, providerFromEnv } from "./translator";
+import { classifyFailure, createTranslator, isMeaningOnly, isSupportedLanguage, isTransient, providerFromEnv, readDisplayOptions } from "./translator";
 import { applyUpdate, currentVersion, isNewer, isSpotifyRunning, latestRelease } from "./updater";
 
 const TRACK_ID = /^[A-Za-z0-9]{22}$/;
@@ -16,6 +17,20 @@ const UPDATE_MIN_INTERVAL_MS = 10 * 60_000;
 const SPOTIFY_EVENT_MIN_INTERVAL_MS = 60_000;
 const UPDATE_PERIOD_MS = 6 * 60 * 60_000;
 const MAX_LOG_BYTES = 5 * 1024 * 1024;
+const LOG_TO_FILE = process.env.SLT_LOG_TO_FILE === "1";
+
+export type DaemonState = {
+  pid: number;
+  root: string;
+  version: string;
+  platform: NodeJS.Platform;
+  spa: string;
+  spotifyVersion: string | null;
+  patchedHash: string | null;
+  canWrite: boolean;
+  lastPatchError: string | null;
+  updatedAt: string;
+};
 
 const CORS = {
   "access-control-allow-origin": SPOTIFY_ORIGIN,
@@ -25,11 +40,21 @@ const CORS = {
   vary: "origin",
 };
 
-const log = (...args: unknown[]) => console.log(new Date().toISOString(), ...args);
+const log = (...args: unknown[]) => {
+  const line = [new Date().toISOString(), ...args.map((value) => (typeof value === "string" ? value : String(value)))].join(" ");
+  if (LOG_TO_FILE) {
+    appendFile(LOG_FILE, `${line}\n`).catch(() => {});
+    return;
+  }
+  console.log(line);
+};
+
 const json = (body: unknown, status = 200) => Response.json(body, { status, headers: CORS });
 
+await mkdir(DATA_DIR, { recursive: true });
 await chmod(ENV_FILE, 0o600).catch(() => {});
 const TOKEN = await loadToken(DATA_DIR);
+const VERSION = await currentVersion();
 
 let provider = providerFromEnv();
 let translate = createTranslator(provider);
@@ -43,6 +68,23 @@ const hasToken = (req: Request) => {
   const expected = Buffer.from(TOKEN);
   return given.length === expected.length && timingSafeEqual(given, expected);
 };
+
+async function writeDaemonState(patch: Pick<DaemonState, "spotifyVersion" | "patchedHash" | "canWrite" | "lastPatchError">) {
+  const state: DaemonState = {
+    pid: process.pid,
+    root: ROOT,
+    version: VERSION,
+    platform: process.platform,
+    spa: spotify.spa,
+    ...patch,
+    updatedAt: new Date().toISOString(),
+  };
+  const tmp = `${STATE_FILE}.${process.pid}.tmp`;
+  try {
+    await writeFile(tmp, JSON.stringify(state, null, 2));
+    await rename(tmp, STATE_FILE);
+  } catch {}
+}
 
 function parseTranslateBody(body: unknown) {
   if (typeof body !== "object" || body === null) return null;
@@ -64,11 +106,13 @@ async function handleTranslate(req: Request) {
     return json({ error: "invalid request" }, 400);
   }
   const started = performance.now();
+  const display = readDisplayOptions(process.env);
   try {
-    const translations = await translate(input.trackId, input.lang, input.lines, req.signal);
-    const filled = translations.filter(Boolean).length;
-    log("translated", input.trackId, `${filled}/${translations.length} lines`, `${Math.round(performance.now() - started)}ms`);
-    return json({ translations });
+    const annotations = await translate.annotate(input.trackId, input.lang, input.lines, display, req.signal);
+    const translations = annotations.map((entry) => entry?.meaning ?? entry?.pronunciationKo ?? entry?.romanization ?? null);
+    const filled = annotations.filter(Boolean).length;
+    log("translated", input.trackId, `${filled}/${annotations.length} lines`, `${Math.round(performance.now() - started)}ms`);
+    return json(isMeaningOnly(display) ? { translations } : { translations, annotations });
   } catch (error) {
     if (req.signal.aborted) {
       log("cancelled", input.trackId, `${Math.round(performance.now() - started)}ms`);
@@ -118,7 +162,7 @@ async function handleDev(req: Request, pathname: string) {
   return new Response("not found", { status: 404, headers: CORS });
 }
 
-Bun.serve({
+const server = Bun.serve({
   hostname: "127.0.0.1",
   port: PORT,
   async fetch(req) {
@@ -136,10 +180,13 @@ Bun.serve({
 
 let lastSeen = "";
 let lastPatchFailure = "";
+let hadPatchFailure = false;
 
 async function ensurePatched() {
   if (updating) return;
   const script = DEV ? DEV_LOADER : EXTENSION;
+  let spotifyVersion: string | null = null;
+  let patchedHash: string | null = null;
   try {
     const hash = await hashFile(script, TOKEN);
     const signature = async () => {
@@ -148,22 +195,51 @@ async function ensurePatched() {
     };
     if ((await signature()) === lastSeen) return;
     const state = await spotify.patchState();
+    spotifyVersion = state.version;
+    patchedHash = state.patchedHash;
     if (state.patchedHash !== hash) {
-      await spotify.apply(script);
+      const applied = await spotify.apply(script);
+      patchedHash = applied.hash;
       log(`patched Spotify ${state.version} with ${DEV ? "dev loader" : "extension"} ${hash}`);
+    } else {
+      await spotify.checkWritable();
+    }
+    if (hadPatchFailure) {
+      log(`patch access restored for Spotify ${state.version}`);
+      hadPatchFailure = false;
     }
     lastSeen = await signature();
     lastPatchFailure = "";
+    await writeDaemonState({ spotifyVersion, patchedHash, canWrite: true, lastPatchError: null });
   } catch (error) {
     const message = String(error);
     if (message !== lastPatchFailure) log("patch check failed", message);
     lastPatchFailure = message;
+    hadPatchFailure = true;
+    await writeDaemonState({ spotifyVersion, patchedHash, canWrite: false, lastPatchError: message });
   }
 }
 
 let lastUpdateCheck = 0;
 let updating = false;
 let rejectedTag = "";
+
+function restartSelf() {
+  server.stop(true);
+  if (process.platform === "win32") {
+    const child = Bun.spawn([process.execPath, join(ROOT, "src/daemon.ts")], {
+      cwd: ROOT,
+      env: { ...process.env, SLT_LOG_TO_FILE: "1" },
+      stdin: "ignore",
+      stdout: "ignore",
+      stderr: "ignore",
+      detached: true,
+      windowsHide: true,
+    });
+    child.unref();
+  }
+  setTimeout(() => process.exit(0), 200);
+}
 
 async function checkForUpdate(reason: string, minIntervalMs = UPDATE_MIN_INTERVAL_MS) {
   if (DEV || !AUTO_UPDATE || updating || Date.now() - lastUpdateCheck < minIntervalMs) return;
@@ -186,7 +262,7 @@ async function checkForUpdate(reason: string, minIntervalMs = UPDATE_MIN_INTERVA
       return;
     }
     log(`updated ${current} to ${result.to} on ${reason}, restarting`);
-    setTimeout(() => process.exit(0), 200);
+    restartSelf();
   } catch (error) {
     log("update check failed", String(error));
   } finally {
@@ -200,6 +276,7 @@ async function watchSpotify() {
   const running = await isSpotifyRunning();
   if (running === spotifyRunning) return;
   spotifyRunning = running;
+  await ensurePatched();
   await checkForUpdate(running ? "spotify start" : "spotify quit", SPOTIFY_EVENT_MIN_INTERVAL_MS);
 }
 
@@ -213,5 +290,5 @@ setInterval(() => checkForUpdate("schedule"), UPDATE_PERIOD_MS);
 setInterval(trimLog, UPDATE_PERIOD_MS);
 setTimeout(() => checkForUpdate("startup"), 10_000);
 log(
-  `v${await currentVersion()} listening on 127.0.0.1:${PORT} with ${provider.id}${DEV ? " (dev)" : ""}${AUTO_UPDATE && !DEV ? "" : " (auto update off)"}`,
+  `v${VERSION} listening on 127.0.0.1:${PORT} with ${provider.id}${DEV ? " (dev)" : ""}${AUTO_UPDATE && !DEV ? "" : " (auto update off)"}`,
 );

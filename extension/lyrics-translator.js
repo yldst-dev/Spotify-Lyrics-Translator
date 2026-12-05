@@ -23,6 +23,8 @@
     key_missing: "이 번역기의 API 키를 입력해 주세요.",
     invalid_translator: "지원하지 않는 번역기입니다.",
     invalid_config: "저장된 설정에 시작할 수 없는 값이 있습니다. .env의 SLT_EFFORT나 CODEX_SERVICE_TIER 같은 값을 확인해 주세요.",
+    display_required: "표시할 항목을 하나 이상 선택해 주세요.",
+    invalid_display: "표시 항목 설정이 올바르지 않습니다.",
     unauthorized: "데몬이 이 Spotify의 인증 토큰을 받아들이지 않습니다. Spotify를 완전히 종료했다가 다시 켜 주세요.",
   };
   const TEST_FAILURES = {
@@ -77,22 +79,45 @@
       opacity: 0.78;
       pointer-events: none;
     }
+    ${LINE_SELECTOR} .slt-line {
+      display: block;
+    }
+    ${LINE_SELECTOR} .slt-line + .slt-line {
+      margin-top: 0.14em;
+    }
+    ${LINE_SELECTOR} .slt-pronunciation,
+    ${LINE_SELECTOR} .slt-romanization {
+      font-size: 0.92em;
+      font-weight: 400;
+      opacity: 0.86;
+    }
     html[data-slt-off] .${NODE_CLASS} { display: none; }
     .${SETTINGS_CLASS} { display: grid; gap: 8px; }
     .${SETTINGS_CLASS} h2, .${SETTINGS_CLASS} p { margin: 0; }
     .${SETTINGS_CLASS} h2 { color: var(--text-base); }
-    .slt-note { color: var(--text-subdued); }
-    .slt-warning { color: var(--text-warning, var(--text-subdued)); }
+    .slt-note { color: var(--text-subdued); word-break: keep-all; }
+    .slt-warning { color: var(--text-warning, var(--text-subdued)); word-break: keep-all; }
     .slt-warning:empty, .slt-status:empty { display: none; }
     .slt-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 8px 20px; padding-block: 8px; }
     .slt-field { display: grid; gap: 8px; }
     .slt-field label { color: var(--text-base); }
-    .slt-input { box-sizing: border-box; width: 100%; height: 40px; padding: 0 12px; color: #fff; background: #333; border: 1px solid transparent; border-radius: 4px; font-family: inherit; font-size: 14px; }
+    .slt-input { box-sizing: border-box; width: 100%; height: 40px; padding: 0 12px; color: #fff; background: #333; border: 1px solid transparent; border-radius: 8px; font-family: inherit; font-size: 14px; }
     .slt-input:focus { outline: none; border-color: var(--essential-base); }
     .slt-input::placeholder { color: var(--text-subdued); }
     .slt-input:disabled { opacity: 0.5; }
+    .slt-display-group { display: grid; gap: 8px; padding-block: 4px 8px; }
+    .slt-display-title { color: var(--text-base); }
+    .slt-checks { display: flex; flex-wrap: wrap; gap: 10px; }
+    .slt-check { display: inline-flex; align-items: center; gap: 10px; min-height: 44px; padding: 0 16px; color: var(--text-base); background: #2a2a2a; border: 1px solid var(--essential-subdued, rgba(255, 255, 255, 0.16)); border-radius: 12px; cursor: pointer; user-select: none; word-break: keep-all; transition: border-color 150ms ease, background-color 150ms ease; }
+    .slt-check:hover { border-color: var(--essential-base, #fff); }
+    .slt-check:has(input:checked) { background: #333; border-color: var(--essential-bright-accent, #1ed760); }
+    .slt-check:has(input:disabled) { opacity: 0.5; cursor: default; }
+    .slt-check input { appearance: none; -webkit-appearance: none; position: relative; flex: none; width: 18px; height: 18px; margin: 0; background: transparent; border: 1.5px solid var(--essential-subdued, #a7a7a7); border-radius: 5px; cursor: inherit; transition: border-color 150ms ease, background-color 150ms ease; }
+    .slt-check input:checked { background: var(--essential-bright-accent, #1ed760); border-color: var(--essential-bright-accent, #1ed760); }
+    .slt-check input:checked::after { content: ""; position: absolute; left: 5px; top: 2px; width: 5px; height: 9px; border: solid #000; border-width: 0 2px 2px 0; transform: rotate(45deg); }
+    .slt-check input:focus-visible { outline: 2px solid var(--essential-base, #fff); outline-offset: 2px; }
     .slt-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
-    .slt-button { min-block-size: 32px; padding: 4px 16px; color: var(--text-base); background: transparent; border: 1px solid var(--essential-subdued); border-radius: 9999px; font-family: inherit; font-size: 14px; font-weight: 700; cursor: pointer; }
+    .slt-button { min-block-size: 40px; padding: 6px 20px; color: var(--text-base); background: transparent; border: 1px solid var(--essential-subdued); border-radius: 9999px; font-family: inherit; font-size: 14px; font-weight: 700; cursor: pointer; transition: border-color 150ms ease; }
     .slt-button:hover:not(:disabled) { border-color: var(--essential-base); }
     .slt-button:focus-visible { outline: 2px solid var(--essential-base); outline-offset: 2px; }
     .slt-button:disabled { opacity: 0.5; cursor: default; }
@@ -142,10 +167,22 @@
         retry = (await res.json().catch(() => ({}))).retry === true;
         throw new Error(String(res.status));
       }
-      const { translations } = await res.json();
+      const body = await res.json();
       const map = new Map();
+      const annotations = Array.isArray(body.annotations) ? body.annotations : null;
+      const translations = Array.isArray(body.translations) ? body.translations : [];
       entry.lines.forEach((text, i) => {
-        if (translations[i]) map.set(normalize(text), translations[i]);
+        const key = normalize(text);
+        if (annotations) {
+          const item = annotations[i];
+          const parts = [];
+          if (item?.pronunciationKo) parts.push({ kind: "pronunciation", text: item.pronunciationKo });
+          if (item?.romanization) parts.push({ kind: "romanization", text: item.romanization });
+          if (item?.meaning) parts.push({ kind: "meaning", text: item.meaning });
+          if (parts.length) map.set(key, parts);
+        } else if (translations[i]) {
+          map.set(key, [{ kind: "meaning", text: translations[i] }]);
+        }
       });
       remember(tracks, trackId, map);
       scheduleRender();
@@ -185,11 +222,21 @@
 
   const field = (label, input) => el("div", { className: "slt-field" }, el("label", { className: "encore-text-body-small", htmlFor: input.id, textContent: label }), input);
 
+  const checkbox = (id, labelText) => {
+    const input = el("input", { id, type: "checkbox" });
+    const label = el("label", { className: "slt-check encore-text-body-small", htmlFor: id }, input, el("span", { textContent: labelText }));
+    return { input, label };
+  };
+
   const buildSettings = () => {
     const translator = el("select", { id: "slt-translator", className: "slt-input" });
     const url = el("input", { id: "slt-api-url", className: "slt-input", type: "url", required: true, spellcheck: false, autocomplete: "off", placeholder: "https://example.com/v1" });
     const key = el("input", { id: "slt-api-key", className: "slt-input", type: "password", spellcheck: false, autocomplete: "new-password" });
+    const showMeaning = checkbox("slt-show-meaning", "한국어 뜻");
+    const showPronunciationKo = checkbox("slt-show-pronunciation-ko", "한국어 발음");
+    const showRomanization = checkbox("slt-show-romanization", "로마자 표기 발음");
     const note = el("p", { className: "slt-note encore-text-body-small", textContent: "저장하면 바로 적용됩니다. 연결 테스트는 입력한 값으로 짧은 문장 하나를 번역해 보며, 저장하지는 않습니다." });
+    const displayNote = el("p", { className: "slt-note encore-text-body-small", textContent: "원하는 항목을 여러 개 함께 고를 수 있습니다." });
     const warning = el("p", { id: "slt-api-url-warning", className: "slt-warning encore-text-body-small" });
     const status = el("p", { className: "slt-status slt-note encore-text-body-small" });
     const save = el("button", { className: "slt-button", type: "submit", textContent: "저장" });
@@ -203,7 +250,7 @@
       status.classList.toggle("slt-warning", failed);
     };
     const setBusy = (busy) => {
-      save.disabled = test.disabled = busy;
+      save.disabled = test.disabled = showMeaning.input.disabled = showPronunciationKo.input.disabled = showRomanization.input.disabled = busy;
     };
     const fill = (id) => {
       const current = translators.find((item) => item.id === id) ?? translators[0];
@@ -217,8 +264,26 @@
       translators = settings.translators;
       translator.replaceChildren(...translators.map(({ id, label }) => el("option", { value: id, textContent: label })));
       fill(settings.translator);
+      const display = settings.display ?? { meaning: true, pronunciationKo: false, romanization: false };
+      showMeaning.input.checked = display.meaning !== false;
+      showPronunciationKo.input.checked = Boolean(display.pronunciationKo);
+      showRomanization.input.checked = Boolean(display.romanization);
     };
-    const values = () => JSON.stringify({ translator: translator.value, apiUrl: url.value, apiKey: key.value });
+    const displayValues = () => ({
+      meaning: showMeaning.input.checked,
+      pronunciationKo: showPronunciationKo.input.checked,
+      romanization: showRomanization.input.checked,
+    });
+    const saveValues = () => JSON.stringify({ translator: translator.value, apiUrl: url.value, apiKey: key.value, display: displayValues() });
+    const testValues = () => JSON.stringify({ translator: translator.value, apiUrl: url.value, apiKey: key.value });
+
+    const displayGroup = el(
+      "div",
+      { className: "slt-display-group" },
+      el("span", { className: "slt-display-title encore-text-body-small", textContent: "가사 표시 항목" }),
+      el("div", { className: "slt-checks" }, showMeaning.label, showPronunciationKo.label, showRomanization.label),
+      displayNote,
+    );
 
     const form = el(
       "form",
@@ -227,6 +292,7 @@
       note,
       el("div", { className: "slt-fields" }, field("번역기", translator)),
       el("div", { className: "slt-fields" }, field("API URL", url), field("API 키", key)),
+      displayGroup,
       warning,
       el("div", { className: "slt-actions" }, save, test, status),
       el("hr", { className: "slt-divider" }),
@@ -239,10 +305,15 @@
 
     form.addEventListener("submit", async (event) => {
       event.preventDefault();
+      const display = displayValues();
+      if (!display.meaning && !display.pronunciationKo && !display.romanization) {
+        report(SAVE_ERRORS.display_required, true);
+        return;
+      }
       setBusy(true);
       report("저장하는 중입니다.");
       try {
-        const res = await api("/settings", { method: "POST", body: values() });
+        const res = await api("/settings", { method: "POST", body: saveValues() });
         const body = await res.json();
         if (!res.ok) {
           report(SAVE_ERRORS[body.error] ?? DAEMON_DOWN, true);
@@ -263,7 +334,7 @@
       setBusy(true);
       report("연결을 확인하는 중입니다. 최대 30초 걸릴 수 있습니다.");
       try {
-        const res = await api("/settings/test", { method: "POST", body: values() });
+        const res = await api("/settings/test", { method: "POST", body: testValues() });
         const body = await res.json();
         if (!res.ok) report(SAVE_ERRORS[body.error] ?? DAEMON_DOWN, true);
         else if (body.ok) report(`연결에 성공했습니다. (${body.provider}, ${body.ms}ms)`);
@@ -298,9 +369,9 @@
     const shown = displayedTrack(texts);
     const translations = tracks.get(shown);
     for (const { line, text } of texts) {
-      const translation = translations?.get(text);
+      const parts = translations?.get(text);
       let node = line.querySelector(`:scope > .${NODE_CLASS}`);
-      if (!translation) {
+      if (!parts?.length) {
         node?.remove();
         continue;
       }
@@ -309,7 +380,25 @@
         node.className = NODE_CLASS;
         line.append(node);
       }
-      if (node.textContent !== translation) node.textContent = translation;
+      if (parts.length === 1) {
+        const only = parts[0];
+        const sig = `${only.kind}:${only.text}`;
+        if (node.__sltKey !== sig) {
+          node.textContent = only.text;
+          node.__sltKey = sig;
+        }
+      } else {
+        const sig = parts.map((part) => `${part.kind}:${part.text}`).join("\n");
+        if (node.__sltKey !== sig) {
+          const children = parts.map((part) => el("span", { className: `slt-line slt-${part.kind}`, textContent: part.text }));
+          if (typeof node.replaceChildren === "function") node.replaceChildren(...children);
+          else {
+            node.textContent = "";
+            node.append(...children);
+          }
+          node.__sltKey = sig;
+        }
+      }
     }
     follow(enabled ? shown : null);
     renderSettings();

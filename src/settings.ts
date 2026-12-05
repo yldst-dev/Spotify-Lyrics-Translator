@@ -1,9 +1,17 @@
 import { rename, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { CONNECTIONS, providerFromEnv, translatorId, type Provider } from "./translator";
+import { CONNECTIONS, providerFromEnv, readDisplayOptions, translatorId, type Provider } from "./translator";
 
 type Env = Record<string, string | undefined>;
-type SaveError = "invalid_translator" | "invalid_url" | "invalid_key" | "key_required" | "key_missing" | "invalid_config";
+type SaveError =
+  | "invalid_translator"
+  | "invalid_url"
+  | "invalid_key"
+  | "key_required"
+  | "key_missing"
+  | "invalid_config"
+  | "invalid_display"
+  | "display_required";
 
 const TEST_LINE = "The quiet river keeps on running.";
 const TEST_TIMEOUT_MS = 30_000;
@@ -37,7 +45,7 @@ export function readSettings(env: Env) {
     const apiUrl = env[urlVar] || defaultUrl;
     return { id, label, apiUrl, hasKey: Boolean(env[keyVar]), plainHttp: usesPlainHttp(apiUrl) };
   });
-  return { translator: translatorId(env), translators };
+  return { translator: translatorId(env), translators, display: readDisplayOptions(env) };
 }
 
 export function activeUsesPlainHttp(env: Env) {
@@ -57,6 +65,19 @@ export async function updateEnvFile(path: string, updates: Record<string, string
   await rename(staging, path);
 }
 
+function resolveDisplay(raw: unknown): SaveError | Record<string, string> {
+  if (raw === undefined) return {};
+  if (typeof raw !== "object" || raw === null) return "invalid_display";
+  const { meaning, pronunciationKo, romanization } = raw as Record<string, unknown>;
+  if (typeof meaning !== "boolean" || typeof pronunciationKo !== "boolean" || typeof romanization !== "boolean") return "invalid_display";
+  if (!meaning && !pronunciationKo && !romanization) return "display_required";
+  return {
+    SLT_SHOW_MEANING: meaning ? "1" : "0",
+    SLT_SHOW_PRONUNCIATION_KO: pronunciationKo ? "1" : "0",
+    SLT_SHOW_ROMANIZATION: romanization ? "1" : "0",
+  };
+}
+
 export function resolveSettings(input: unknown, env: Env): SaveError | Record<string, string> {
   const fields = (typeof input === "object" && input !== null ? input : {}) as Record<string, unknown>;
   const translator = fields.translator ?? translatorId(env);
@@ -70,7 +91,10 @@ export function resolveSettings(input: unknown, env: Env): SaveError | Record<st
   if (!key && !env[keyVar]) return "key_missing";
   if (!key && parseUrl(env[urlVar] || defaultUrl)?.origin !== parseUrl(url)?.origin) return "key_required";
 
-  const updates = { SLT_TRANSLATOR: translator, [urlVar]: url, ...(key ? { [keyVar]: key } : {}) };
+  const display = resolveDisplay(fields.display);
+  if (typeof display === "string") return display;
+
+  const updates = { SLT_TRANSLATOR: translator, [urlVar]: url, ...(key ? { [keyVar]: key } : {}), ...display };
   try {
     providerFromEnv({ ...env, ...updates });
   } catch {
@@ -97,5 +121,5 @@ export async function runConnectionTest(provider: Provider, signal: AbortSignal)
   const lines = await provider.translate("ko", [{ i: 0, text: TEST_LINE }], {
     signal: AbortSignal.any([signal, AbortSignal.timeout(TEST_TIMEOUT_MS)]),
   });
-  if (!lines.some(({ text }) => text.trim())) throw new Error("the provider returned an empty answer");
+  if (!lines.some((entry) => (entry.text ?? entry.meaning ?? "").trim())) throw new Error("the provider returned an empty answer");
 }
